@@ -22,3 +22,4 @@ export function DownloadButtons({ analysis }: { analysis: CompanyAnalysis }) {
     </section>
   );
 }
+

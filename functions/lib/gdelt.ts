@@ -1,4 +1,4 @@
-import type { Article } from "./types";
+import type { ExternalSource } from "./types";
 import { unique } from "./parser";
 
 type GdeltArticle = {
@@ -6,11 +6,24 @@ type GdeltArticle = {
   url?: string;
   domain?: string;
   seendate?: string;
-  socialimage?: string;
+  snippet?: string;
 };
 
-export async function searchGdelt(query: string, relatedCompany: string, relatedPerson?: string, maxrecords = 10): Promise<Article[]> {
+function classifySource(query: string): ExternalSource["sourceType"] {
+  const q = query.toLowerCase();
+  if (q.includes("funding") || q.includes("series") || q.includes("raises")) return "funding_article";
+  if (q.includes("interview")) return "interview_article";
+  return "news_article";
+}
+
+export async function searchGdelt(
+  query: string,
+  relatedCompany: string,
+  relatedPerson?: string,
+  maxrecords = 10,
+): Promise<ExternalSource[]> {
   try {
+    console.log("[gdelt] request", { query, relatedCompany, relatedPerson, maxrecords });
     const url = new URL("https://api.gdeltproject.org/api/v2/doc/doc");
     url.searchParams.set("query", query);
     url.searchParams.set("mode", "artlist");
@@ -21,36 +34,63 @@ export async function searchGdelt(query: string, relatedCompany: string, related
     const response = await fetch(url.toString(), {
       headers: { Accept: "application/json" },
     });
-    if (!response.ok) return [];
+    if (!response.ok) {
+      console.warn("[gdelt] request_failed", { query, status: response.status, statusText: response.statusText });
+      return [];
+    }
 
     const data = (await response.json()) as { articles?: GdeltArticle[] };
-    const articles = (data.articles ?? [])
+    const sources = (data.articles ?? [])
       .filter((article) => article.title && article.url)
       .map((article) => ({
         title: article.title ?? "",
         url: article.url ?? "",
-        source: article.domain ?? "",
+        sourceName: article.domain ?? "",
+        sourceDomain: article.domain ?? "",
         publishedDate: article.seendate ?? "",
+        snippet: article.snippet ?? "",
+        sourceType: classifySource(query),
+        sourceGrade: "news_search" as const,
+        matchedKeywords: [relatedCompany, relatedPerson].filter(Boolean) as string[],
         relatedPerson,
-        relatedCompany,
       }));
 
-    return unique(articles, (article) => article.url).slice(0, maxrecords);
-  } catch {
+    const uniqueSources = unique(sources, (source) => source.url).slice(0, maxrecords);
+    console.log("[gdelt] response", {
+      query,
+      status: response.status,
+      rawArticleCount: data.articles?.length ?? 0,
+      articleCount: uniqueSources.length,
+    });
+    return uniqueSources;
+  } catch (error) {
+    console.error("[gdelt] error", {
+      query,
+      message: error instanceof Error ? error.message : String(error),
+    });
     return [];
   }
 }
 
-export async function searchPersonArticles(personName: string, companyName: string): Promise<Article[]> {
-  const queries = [
-    `"${personName}" "${companyName}"`,
-    `"${personName}" "${companyName}" founder`,
-    `"${personName}" "${companyName}" CEO`,
+export async function searchExternalSources(companyName: string, keywords: string[], maxrecords = 8): Promise<ExternalSource[]> {
+  const baseQueries = [
+    `"${companyName}" founder`,
+    `"${companyName}" CEO`,
+    `"${companyName}" "founder and CEO"`,
+    `"${companyName}" co-founder`,
+    `"${companyName}" raises CEO`,
     `"${companyName}" funding founder`,
-    `"${companyName}" investment CEO`,
+    `"${companyName}" Series A founder`,
+    `"${companyName}" interview CEO`,
   ];
-  const results = await Promise.all(queries.map((query) => searchGdelt(query, companyName, personName, 10)));
-  return unique(results.flat(), (article) => article.url)
-    .sort((a, b) => Date.parse(b.publishedDate) - Date.parse(a.publishedDate))
-    .slice(0, 10);
+  const keywordQueries = keywords.flatMap((keyword) => [
+    `"${companyName}" "${keyword}" founder`,
+    `"${companyName}" "${keyword}" CEO`,
+    `"${companyName}" "${keyword}" funding`,
+    `"${companyName}" "${keyword}" interview`,
+  ]);
+  const queries = [...baseQueries, ...keywordQueries].slice(0, 16);
+  const results = await Promise.all(queries.map((query) => searchGdelt(query, companyName, undefined, maxrecords)));
+  return unique(results.flat(), (source) => source.url).slice(0, 30);
 }
+

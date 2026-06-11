@@ -1,4 +1,4 @@
-import type { CompanyAnalysis } from "../types";
+import type { CompanyAnalysis, PersonAnalysis } from "../types";
 
 function downloadBlob(filename: string, content: string, type: string) {
   const blob = new Blob([content], { type });
@@ -17,13 +17,13 @@ function csvEscape(value: unknown) {
   return `"${text.replace(/"/g, '""')}"`;
 }
 
+function allPeople(analysis: CompanyAnalysis): PersonAnalysis[] {
+  return [...analysis.executives, ...analysis.leadership, ...analysis.advisors, ...analysis.investors, ...analysis.unknownPeople];
+}
+
 export function downloadJson(analysis: CompanyAnalysis) {
-  const safeName = analysis.companyName.replace(/[^\w가-힣-]+/g, "_");
-  downloadBlob(
-    `${safeName}_executive_analysis.json`,
-    JSON.stringify(analysis, null, 2),
-    "application/json;charset=utf-8",
-  );
+  const safeName = analysis.company.companyName.replace(/[^\w가-힣]+/g, "_");
+  downloadBlob(`${safeName}_executive_analysis.json`, JSON.stringify(analysis, null, 2), "application/json;charset=utf-8");
 }
 
 export function downloadCsv(analysis: CompanyAnalysis) {
@@ -32,62 +32,31 @@ export function downloadCsv(analysis: CompanyAnalysis) {
       "company",
       "name",
       "title",
-      "confidence_score",
-      "confidence_level",
-      "career_summary",
-      "recent_news_summary",
-      "business_implications",
+      "person_type",
+      "verification_grade",
+      "confirmed_facts",
+      "interpretation",
       "risks_or_unknowns",
       "source_urls",
-      "article_title",
-      "article_source",
-      "article_date",
-      "article_url",
     ],
   ];
 
-  for (const executive of analysis.key_executives) {
-    if (executive.articles.length === 0) {
-      rows.push([
-        analysis.companyName,
-        executive.name,
-        executive.current_title,
-        String(executive.confidence_score),
-        executive.confidence_level,
-        executive.career_summary.join(" | "),
-        executive.recent_news_summary.join(" | "),
-        executive.business_implications.join(" | "),
-        executive.risks_or_unknowns.join(" | "),
-        executive.source_urls.join(" | "),
-        "",
-        "",
-        "",
-        "",
-      ]);
-      continue;
-    }
-
-    for (const article of executive.articles) {
-      rows.push([
-        analysis.companyName,
-        executive.name,
-        executive.current_title,
-        String(executive.confidence_score),
-        executive.confidence_level,
-        executive.career_summary.join(" | "),
-        executive.recent_news_summary.join(" | "),
-        executive.business_implications.join(" | "),
-        executive.risks_or_unknowns.join(" | "),
-        executive.source_urls.join(" | "),
-        article.title,
-        article.source,
-        article.publishedDate,
-        article.url,
-      ]);
-    }
+  for (const person of allPeople(analysis)) {
+    rows.push([
+      analysis.company.companyName,
+      person.name,
+      person.primaryTitle,
+      person.personType,
+      person.verificationGrade,
+      person.confirmedFacts.join(" | "),
+      person.interpretation.join(" | "),
+      person.risksOrUnknowns.join(" | "),
+      person.sourceUrls.join(" | "),
+    ]);
   }
 
   const csv = "\uFEFF" + rows.map((row) => row.map(csvEscape).join(",")).join("\n");
-  const safeName = analysis.companyName.replace(/[^\w가-힣-]+/g, "_");
+  const safeName = analysis.company.companyName.replace(/[^\w가-힣]+/g, "_");
   downloadBlob(`${safeName}_executive_analysis.csv`, csv, "text/csv;charset=utf-8");
 }
+

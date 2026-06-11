@@ -20,6 +20,7 @@ export async function generateJson<T>(env: Env, prompt: string): Promise<T> {
   let lastError = "Gemini API 호출에 실패했습니다.";
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    console.log("[gemini] request", { model, attempt: attempt + 1 });
     const response = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -31,6 +32,7 @@ export async function generateJson<T>(env: Env, prompt: string): Promise<T> {
         },
       }),
     });
+    console.log("[gemini] response", { model, attempt: attempt + 1, status: response.status, ok: response.ok });
 
     if (response.ok) {
       const data = (await response.json()) as {

@@ -1,12 +1,12 @@
 import { CheckCircle2, Loader2 } from "lucide-react";
 
 const steps = [
-  "회사명 정규화",
-  "공식 웹사이트 확인",
-  "공식 페이지 본문 추출",
-  "Gemini 경영진 후보 추출",
-  "GDELT 기사 검색",
-  "인물별 요약 및 신뢰도 계산",
+  "회사 식별",
+  "공식 출처 수집",
+  "공식 출처 인물 추출",
+  "외부 출처 검색",
+  "인물 병합 및 검증 등급 산정",
+  "Gemini 요약",
 ];
 
 export function LoadingSteps({ active }: { active: number }) {
@@ -18,10 +18,7 @@ export function LoadingSteps({ active }: { active: number }) {
       </div>
       <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
         {steps.map((step, index) => (
-          <div
-            key={step}
-            className={`flex items-center gap-2 text-sm ${index <= active ? "text-blue-950" : "text-slate-500"}`}
-          >
+          <div key={step} className={`flex items-center gap-2 text-sm ${index <= active ? "text-blue-950" : "text-slate-500"}`}>
             {index < active ? <CheckCircle2 size={16} /> : <span className="h-4 w-4 rounded-full border border-current" />}
             {step}
           </div>
@@ -30,3 +27,4 @@ export function LoadingSteps({ active }: { active: number }) {
     </div>
   );
 }
+

@@ -1,7 +1,11 @@
-import type { PageText } from "./types";
+import type { CrawledPage } from "./types";
 import { isBlockedHost, normalizeUrl } from "./normalize";
 
-const PATHS = ["/", "/about", "/about-us", "/team", "/leadership", "/company", "/people", "/press", "/news", "/blog"];
+const PATHS = ["/", "/about", "/about-us", "/company", "/team", "/leadership", "/people", "/founders", "/careers", "/press", "/news", "/blog"];
+
+function extractTitle(html: string) {
+  return html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.replace(/\s+/g, " ").trim();
+}
 
 function stripHtml(html: string) {
   return html
@@ -22,11 +26,11 @@ function stripHtml(html: string) {
     .trim();
 }
 
-export async function crawlOfficialPages(officialUrl: string): Promise<PageText[]> {
+export async function crawlOfficialPages(officialUrl: string): Promise<CrawledPage[]> {
   const base = normalizeUrl(officialUrl);
   if (!base || isBlockedHost(base)) return [];
 
-  const pages: PageText[] = [];
+  const pages: CrawledPage[] = [];
   for (const path of PATHS) {
     if (pages.length >= 10) break;
     try {
@@ -39,9 +43,10 @@ export async function crawlOfficialPages(officialUrl: string): Promise<PageText[
       });
       const contentType = response.headers.get("content-type") ?? "";
       if (!response.ok || !contentType.includes("text/html")) continue;
-      const text = stripHtml(await response.text()).slice(0, 20_000);
+      const html = await response.text();
+      const text = stripHtml(html).slice(0, 20_000);
       if (text.length < 200) continue;
-      pages.push({ url: pageUrl, text });
+      pages.push({ url: pageUrl, title: extractTitle(html), text, sourceType: "official_site", fetchStatus: "success" });
     } catch {
       continue;
     }

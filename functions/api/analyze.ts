@@ -1,24 +1,44 @@
-import { calculateConfidence, confidenceLevel } from "../lib/confidence";
 import { crawlOfficialPages } from "../lib/crawler";
 import { generateJson } from "../lib/gemini";
-import { searchGdelt, searchPersonArticles } from "../lib/gdelt";
+import { searchExternalSources } from "../lib/gdelt";
 import { findOfficialWebsite } from "../lib/wikidata";
 import { normalizeCompanyName, normalizeUrl } from "../lib/normalize";
 import { unique } from "../lib/parser";
-import type { Article, CompanyAnalysis, ExecutiveAnalysis, ExecutiveCandidate, PageText } from "../lib/types";
+import type {
+  AnalysisMode,
+  AnalyzeInput,
+  CompanyAnalysisResult,
+  CompanyIdentity,
+  ConfidenceLabel,
+  CrawledPage,
+  CurrentOrPast,
+  ExternalPersonEvidence,
+  ExternalSource,
+  PersonAnalysis,
+  PersonCandidate,
+  PersonEvidence,
+  PersonProfile,
+  PersonType,
+  SourceGrade,
+  VerificationGrade,
+} from "../lib/types";
 
 type Env = {
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
 };
 
+type PersonSummaryJson = {
+  confirmedFacts?: string[];
+  interpretation?: string[];
+  risksOrUnknowns?: string[];
+};
+
 type CompanySummaryJson = {
-  company_overview?: string;
-  key_executives?: string[];
-  management_strengths?: string[];
-  potential_risks?: string[];
-  questions_to_verify?: string[];
-  one_line_summary?: string;
+  oneLineSummary?: string;
+  managementStrengths?: string[];
+  potentialRisks?: string[];
+  questionsToVerify?: string[];
 };
 
 function json(data: unknown, status = 200) {
@@ -29,243 +49,449 @@ function toArray(value: unknown): string[] {
   return Array.isArray(value) ? value.map((item) => String(item)).filter(Boolean) : [];
 }
 
-function buildExecutivePrompt(companyName: string, page: PageText) {
-  return `너는 스타트업 리서치 애널리스트다.
+function uniqueStrings(values: string[]) {
+  return [...new Set(values.filter(Boolean))];
+}
 
-아래 웹페이지 텍스트에서 회사의 경영진 또는 핵심 인물을 추출해라.
+function domainFromUrl(url?: string) {
+  if (!url) return undefined;
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return undefined;
+  }
+}
 
-규칙:
-- Founder, Co-founder, CEO, CTO, COO, CFO, President, VP, Head of, Advisor, Board Member를 우선 추출한다.
-- 이름, 직책, 현재/과거 여부, 근거 문장, 출처 URL, confidence를 반환한다.
-- 확실하지 않으면 current_or_past를 unclear로 표시한다.
-- 출처에 없는 내용은 추정하지 않는다.
-- JSON 배열만 반환한다.
-- 설명 문장은 붙이지 마라.
+function normalizeStatus(value: unknown): CurrentOrPast {
+  return value === "current" || value === "past" || value === "unclear" ? value : "unclear";
+}
 
-출력 형식:
+function normalizePersonType(value: unknown, title = ""): PersonType {
+  if (value === "executive" || value === "leadership" || value === "advisor" || value === "investor" || value === "unknown") {
+    return value;
+  }
+  const lowered = title.toLowerCase();
+  if (/(founder|co-founder|ceo|chief executive|cto|coo|cfo|president)/.test(lowered)) return "executive";
+  if (/(advisor|board member|scientific advisor)/.test(lowered)) return "advisor";
+  if (/(investor|backer|vc|venture partner|angel)/.test(lowered)) return "investor";
+  if (/(vp|head of|general manager|lead)/.test(lowered)) return "leadership";
+  return "unknown";
+}
+
+function normalizeConfidenceLabel(value: unknown): ConfidenceLabel {
+  return value === "confirmed" || value === "likely" || value === "unclear" ? value : "unclear";
+}
+
+function sourceGrade(sourceType: ExternalSource["sourceType"] | "official_site"): SourceGrade {
+  if (sourceType === "official_site") return "official";
+  if (sourceType === "manual_url") return "manual";
+  if (sourceType === "database_profile") return "database";
+  if (sourceType === "funding_article" || sourceType === "interview_article" || sourceType === "partner_case_study") {
+    return "external_verified";
+  }
+  if (sourceType === "news_article") return "news_search";
+  return "low_confidence";
+}
+
+function buildCompanyIdentity(input: AnalyzeInput, officialUrl?: string): CompanyIdentity {
+  const normalizedName = normalizeCompanyName(input.companyName);
+  const domain = domainFromUrl(officialUrl);
+  const productKeywords = uniqueStrings([...(input.disambiguationKeywords ?? []), domain ?? ""]);
+  const identityWarnings: string[] = [];
+  if (!officialUrl) identityWarnings.push("Official URL could not be resolved.");
+  if (normalizedName.length <= 4 && productKeywords.length === 0) {
+    identityWarnings.push("Company name is short or generic; add disambiguation keywords.");
+  }
+  return {
+    companyName: normalizedName,
+    normalizedName: normalizedName.toLowerCase(),
+    officialUrl,
+    domain,
+    productKeywords,
+    identityStatus: input.officialUrl ? "confirmed" : officialUrl ? "likely" : "unclear",
+    identityWarnings,
+  };
+}
+
+function buildOfficialPeoplePrompt(company: CompanyIdentity, page: CrawledPage) {
+  return `You are extracting people from official startup/company pages.
+
+Return JSON only. Extract executives, leadership, advisors, investors, and unknown people from the page text.
+Do not infer facts not supported by the page. Angel investors and advisors must not be classified as executives.
+
+Output:
 [
   {
     "name": "",
     "title": "",
-    "current_or_past": "current|past|unclear",
+    "personType": "executive|leadership|advisor|investor|unknown",
+    "currentOrPast": "current|past|unclear",
     "evidence": "",
-    "source_url": "",
-    "confidence": 0.0
+    "sourceUrl": "",
+    "sourceType": "official_site",
+    "confidenceLabel": "confirmed|likely|unclear"
   }
 ]
 
-회사명:
-${companyName}
-
-URL:
-${page.url}
-
-본문:
+Company: ${company.companyName}
+Official URL: ${company.officialUrl ?? ""}
+Page URL: ${page.url}
+Page text:
 ${page.text}`;
 }
 
-function buildPersonSummaryPrompt(companyName: string, candidate: ExecutiveCandidate, sources: Array<ExecutiveCandidate | Article>) {
-  return `너는 스타트업 투자 검토를 지원하는 리서치 애널리스트다.
+function buildExternalEvidencePrompt(company: CompanyIdentity, sources: ExternalSource[]) {
+  return `You are extracting founder/CEO and role evidence from source metadata.
 
-아래 출처 정보를 기반으로 특정 경영진의 이력과 최근 기사 내용을 요약해라.
+Use only the provided titles, snippets, dates, and URLs. Do not invent facts. Separate advisors and investors from executives.
+Return JSON only.
 
-규칙:
-- 확인된 사실과 추정을 구분한다.
-- 출처 없는 내용은 작성하지 않는다.
-- 동명이인 가능성이 있으면 명시한다.
-- 투자/사업개발 관점에서 의미 있는 내용을 정리한다.
-- 과장하지 않는다.
-- 한국어로 작성한다.
-- JSON만 반환한다.
-- 설명 문장은 붙이지 마라.
+Output:
+[
+  {
+    "name": "",
+    "title": "",
+    "personType": "executive|leadership|advisor|investor|unknown",
+    "evidence": "",
+    "sourceUrl": "",
+    "sourceType": "funding_article|interview_article|partner_case_study|database_profile|news_article|manual_url|unknown",
+    "confidenceLabel": "confirmed|likely|unclear"
+  }
+]
 
-출력 형식:
+Company: ${company.companyName}
+Disambiguation keywords: ${company.productKeywords.join(", ")}
+Sources:
+${JSON.stringify(
+  sources.map((source) => ({
+    title: source.title,
+    url: source.url,
+    sourceDomain: source.sourceDomain,
+    publishedDate: source.publishedDate,
+    snippet: source.snippet,
+    sourceType: source.sourceType,
+  })),
+  null,
+  2,
+)}`;
+}
+
+function buildPersonSummaryPrompt(profile: PersonProfile, grade: VerificationGrade) {
+  return `You are writing a conservative source-based executive intelligence summary.
+
+Use only the evidence below. Separate confirmed facts from interpretation and risks/unknowns. Return JSON only.
+
+Output:
 {
-  "name": "",
-  "current_title": "",
-  "career_summary": [],
-  "recent_news_summary": [],
-  "business_implications": [],
-  "risks_or_unknowns": [],
-  "source_urls": []
+  "confirmedFacts": [],
+  "interpretation": [],
+  "risksOrUnknowns": []
 }
 
-회사명:
-${companyName}
-
-인물명:
-${candidate.name}
-
-직책 후보:
-${candidate.title}
-
-출처 목록:
-${JSON.stringify(sources, null, 2)}`;
+Person:
+${JSON.stringify({ ...profile, verificationGrade: grade }, null, 2)}`;
 }
 
-function buildCompanySummaryPrompt(companyName: string, officialUrl: string, executives: ExecutiveAnalysis[], articles: Article[]) {
-  return `너는 CVC/M&A 검토용 스타트업 분석 보고서를 작성하는 전략기획 담당자다.
+function buildCompanySummaryPrompt(company: CompanyIdentity, people: PersonAnalysis[], sources: ExternalSource[], warnings: string[]) {
+  return `Write a conservative company management summary from source-based findings.
+Do not recommend investment. Do not overstate weak signals. Return JSON only.
 
-아래 회사 정보와 경영진 정보를 바탕으로 회사의 경영진 관점 요약을 작성해라.
-
-규칙:
-- 근거가 부족한 내용은 “확인 필요”로 표시한다.
-- 출처가 있는 정보만 사실로 작성한다.
-- 투자 추천 여부를 단정하지 않는다.
-- 한국어로 간결하게 작성한다.
-- JSON만 반환한다.
-
-출력 형식:
+Output:
 {
-  "company_overview": "",
-  "key_executives": [],
-  "management_strengths": [],
-  "potential_risks": [],
-  "questions_to_verify": [],
-  "one_line_summary": ""
+  "oneLineSummary": "",
+  "managementStrengths": [],
+  "potentialRisks": [],
+  "questionsToVerify": []
 }
 
-입력:
-${JSON.stringify({ companyName, officialUrl }, null, 2)}
-${JSON.stringify(executives, null, 2)}
-${JSON.stringify(articles.slice(0, 30), null, 2)}`;
+Company:
+${JSON.stringify(company, null, 2)}
+People:
+${JSON.stringify(people, null, 2)}
+Sources:
+${JSON.stringify(sources.slice(0, 30), null, 2)}
+Warnings:
+${JSON.stringify(warnings, null, 2)}`;
 }
 
-function normalizeCandidate(candidate: ExecutiveCandidate, sourceUrl: string): ExecutiveCandidate | null {
-  if (!candidate?.name || !candidate?.title) return null;
-  const status = ["current", "past", "unclear"].includes(candidate.current_or_past)
-    ? candidate.current_or_past
-    : "unclear";
+function normalizeOfficialCandidate(item: Partial<PersonCandidate>, fallbackUrl: string): PersonCandidate | null {
+  if (!item?.name || !item?.title) return null;
+  const title = String(item.title).trim();
   return {
-    name: String(candidate.name).trim(),
-    title: String(candidate.title).trim(),
-    current_or_past: status,
-    evidence: String(candidate.evidence ?? "").trim(),
-    source_url: normalizeUrl(candidate.source_url) ?? sourceUrl,
-    confidence: Number.isFinite(Number(candidate.confidence)) ? Number(candidate.confidence) : 0,
+    name: String(item.name).trim(),
+    title,
+    personType: normalizePersonType(item.personType, title),
+    currentOrPast: normalizeStatus(item.currentOrPast),
+    evidence: String(item.evidence ?? "").trim(),
+    sourceUrl: normalizeUrl(item.sourceUrl) ?? fallbackUrl,
+    sourceType: "official_site",
+    confidenceLabel: normalizeConfidenceLabel(item.confidenceLabel),
   };
 }
 
-function mergeCandidates(candidates: ExecutiveCandidate[]) {
-  const grouped = new Map<string, ExecutiveCandidate>();
-  for (const candidate of candidates) {
-    const key = `${candidate.name.toLowerCase()}::${candidate.title.toLowerCase()}`;
-    const existing = grouped.get(key);
-    if (!existing || candidate.confidence > existing.confidence) {
-      grouped.set(key, candidate);
-    }
-  }
-  return [...grouped.values()]
-    .sort((a, b) => b.confidence - a.confidence)
-    .slice(0, 8);
-}
-
-async function extractCandidates(env: Env, companyName: string, pages: PageText[]) {
-  const extracted: ExecutiveCandidate[] = [];
-  for (const page of pages) {
-    const result = await generateJson<ExecutiveCandidate[]>(env, buildExecutivePrompt(companyName, page));
-    for (const item of result) {
-      const normalized = normalizeCandidate(item, page.url);
-      if (normalized) extracted.push(normalized);
-    }
-  }
-  return mergeCandidates(extracted);
-}
-
-async function summarizeExecutive(
-  env: Env,
-  companyName: string,
-  candidate: ExecutiveCandidate,
-  articles: Article[],
-  allCandidates: ExecutiveCandidate[],
-  wikidataMatched: boolean,
-): Promise<ExecutiveAnalysis> {
-  const sourceCandidates = allCandidates.filter((item) => item.name.toLowerCase() === candidate.name.toLowerCase());
-  const summary = await generateJson<Partial<ExecutiveAnalysis>>(
-    env,
-    buildPersonSummaryPrompt(companyName, candidate, [...sourceCandidates, ...articles]),
-  );
-  const sourceUrls = unique(
-    [...toArray(summary.source_urls), ...sourceCandidates.map((item) => item.source_url), ...articles.map((article) => article.url)],
-    (url) => url,
-  );
-  const score = calculateConfidence(candidate, articles, allCandidates, wikidataMatched);
-
+function normalizeExternalEvidence(item: Partial<ExternalPersonEvidence>): ExternalPersonEvidence | null {
+  if (!item?.name || !item?.title || !item?.sourceUrl) return null;
+  const title = String(item.title).trim();
+  const sourceUrl = normalizeUrl(item.sourceUrl);
+  if (!sourceUrl) return null;
+  const sourceType = item.sourceType && item.sourceType !== "official_site" ? item.sourceType : "unknown";
   return {
-    name: String(summary.name || candidate.name),
-    current_title: String(summary.current_title || candidate.title),
-    career_summary: toArray(summary.career_summary),
-    recent_news_summary: toArray(summary.recent_news_summary),
-    business_implications: toArray(summary.business_implications),
-    risks_or_unknowns: toArray(summary.risks_or_unknowns),
-    source_urls: sourceUrls,
-    confidence_score: score,
-    confidence_level: confidenceLevel(score),
-    articles,
+    name: String(item.name).trim(),
+    title,
+    personType: normalizePersonType(item.personType, title),
+    evidence: String(item.evidence ?? "").trim(),
+    sourceUrl,
+    sourceType,
+    confidenceLabel: normalizeConfidenceLabel(item.confidenceLabel),
+  };
+}
+
+async function extractOfficialCandidates(env: Env, company: CompanyIdentity, pages: CrawledPage[]) {
+  const candidates: PersonCandidate[] = [];
+  for (const page of pages) {
+    const result = await generateJson<Partial<PersonCandidate>[]>(env, buildOfficialPeoplePrompt(company, page));
+    for (const item of result) {
+      const normalized = normalizeOfficialCandidate(item, page.url);
+      if (normalized) candidates.push(normalized);
+    }
+  }
+  return unique(candidates, (candidate) => `${candidate.name.toLowerCase()}::${candidate.title.toLowerCase()}::${candidate.sourceUrl}`);
+}
+
+async function extractExternalEvidence(env: Env, company: CompanyIdentity, sources: ExternalSource[]) {
+  if (sources.length === 0) return [];
+  const result = await generateJson<Partial<ExternalPersonEvidence>[]>(env, buildExternalEvidencePrompt(company, sources));
+  return unique(
+    result.map(normalizeExternalEvidence).filter((item): item is ExternalPersonEvidence => Boolean(item)),
+    (item) => `${item.name.toLowerCase()}::${item.title.toLowerCase()}::${item.sourceUrl}`,
+  );
+}
+
+function manualSources(urls: string[] = []): ExternalSource[] {
+  return urls
+    .map((url) => normalizeUrl(url))
+    .filter((url): url is string => Boolean(url))
+    .map((url) => ({
+      title: url,
+      url,
+      sourceDomain: domainFromUrl(url) ?? "",
+      sourceName: domainFromUrl(url) ?? "",
+      sourceType: "manual_url" as const,
+      sourceGrade: "manual" as const,
+      matchedKeywords: [],
+    }));
+}
+
+function mergeProfiles(officialCandidates: PersonCandidate[], externalEvidence: ExternalPersonEvidence[]): PersonProfile[] {
+  const grouped = new Map<string, PersonProfile>();
+  const addEvidence = (evidence: PersonEvidence) => {
+    const key = evidence.name.toLowerCase();
+    const existing = grouped.get(key);
+    if (!existing) {
+      grouped.set(key, {
+        name: evidence.name,
+        titles: [evidence.title],
+        primaryTitle: evidence.title,
+        personType: evidence.personType,
+        currentOrPast: evidence.sourceType === "official_site" ? (evidence as PersonEvidence & { currentOrPast?: CurrentOrPast }).currentOrPast ?? "unclear" : "unclear",
+        evidences: [evidence],
+        sourceUrls: [evidence.sourceUrl],
+        sourceTypes: [evidence.sourceType],
+        conflictWarnings: [],
+      });
+      return;
+    }
+    if (!existing.titles.includes(evidence.title)) existing.titles.push(evidence.title);
+    if (!existing.sourceUrls.includes(evidence.sourceUrl)) existing.sourceUrls.push(evidence.sourceUrl);
+    if (!existing.sourceTypes.includes(evidence.sourceType)) existing.sourceTypes.push(evidence.sourceType);
+    existing.evidences.push(evidence);
+    if (existing.personType !== evidence.personType && evidence.personType !== "unknown") {
+      existing.conflictWarnings.push(`Conflicting role: ${existing.personType} vs ${evidence.personType}`);
+    }
+    if (existing.personType === "unknown" || evidence.personType === "executive") existing.personType = evidence.personType;
+    if (existing.primaryTitle === "unknown" || /founder|ceo/i.test(evidence.title)) existing.primaryTitle = evidence.title;
+  };
+
+  for (const candidate of officialCandidates) {
+    addEvidence({
+      name: candidate.name,
+      title: candidate.title,
+      personType: candidate.personType,
+      evidence: candidate.evidence,
+      sourceUrl: candidate.sourceUrl,
+      sourceType: "official_site",
+      sourceGrade: "official",
+      confidenceLabel: candidate.confidenceLabel,
+      currentOrPast: candidate.currentOrPast,
+    } as PersonEvidence & { currentOrPast: CurrentOrPast });
+  }
+  for (const evidence of externalEvidence) {
+    addEvidence({ ...evidence, sourceGrade: sourceGrade(evidence.sourceType) });
+  }
+  return [...grouped.values()];
+}
+
+function verificationGrade(profile: PersonProfile): VerificationGrade {
+  const officialCount = profile.evidences.filter((item) => item.sourceGrade === "official").length;
+  const externalCount = profile.evidences.filter((item) => item.sourceGrade !== "official").length;
+  if (officialCount > 0 && externalCount >= 2) return "A";
+  if (officialCount > 0 && externalCount >= 1) return "B";
+  if (officialCount > 0) return "C";
+  if (externalCount > 0) return "D";
+  return "E";
+}
+
+async function summarizeProfile(env: Env, profile: PersonProfile): Promise<PersonAnalysis> {
+  const grade = verificationGrade(profile);
+  const summary = await generateJson<PersonSummaryJson>(env, buildPersonSummaryPrompt(profile, grade));
+  return {
+    name: profile.name,
+    primaryTitle: profile.primaryTitle,
+    personType: profile.personType,
+    verificationGrade: grade,
+    confirmedFacts: toArray(summary.confirmedFacts),
+    interpretation: toArray(summary.interpretation),
+    risksOrUnknowns: uniqueStrings([...toArray(summary.risksOrUnknowns), ...profile.conflictWarnings]),
+    sourceUrls: profile.sourceUrls,
+  };
+}
+
+function splitPeople(people: PersonAnalysis[]) {
+  return {
+    executives: people.filter((person) => person.personType === "executive"),
+    leadership: people.filter((person) => person.personType === "leadership"),
+    advisors: people.filter((person) => person.personType === "advisor"),
+    investors: people.filter((person) => person.personType === "investor"),
+    unknownPeople: people.filter((person) => person.personType === "unknown"),
   };
 }
 
 export const onRequestPost = async ({ request, env }: { request: Request; env: Env }) => {
+  let stage = "start";
   try {
-    const body = (await request.json().catch(() => null)) as { companyName?: string; officialUrl?: string } | null;
+    const body = (await request.json().catch(() => null)) as AnalyzeInput | null;
     const companyName = normalizeCompanyName(body?.companyName ?? "");
     if (!companyName) return json({ error: "회사명을 입력해 주세요." }, 400);
 
-    const wikidataUrl = await findOfficialWebsite(companyName);
-    const officialUrl = normalizeUrl(body?.officialUrl) ?? wikidataUrl ?? undefined;
-    if (!officialUrl) {
-      return json({ error: "공식 홈페이지를 찾지 못했습니다. 공식 홈페이지 URL을 직접 입력해 주세요." }, 422);
+    const input: AnalyzeInput = {
+      companyName,
+      officialUrl: body?.officialUrl,
+      disambiguationKeywords: body?.disambiguationKeywords ?? [],
+      manualSourceUrls: body?.manualSourceUrls ?? [],
+      analysisMode: body?.analysisMode ?? "source_based",
+    };
+    const analysisMode: AnalysisMode = input.analysisMode ?? "source_based";
+    const warnings: string[] = [];
+    if (analysisMode !== "source_based") {
+      warnings.push(`${analysisMode} mode is accepted but currently handled by the source_based pipeline.`);
     }
 
-    const pages = await crawlOfficialPages(officialUrl);
-    if (pages.length === 0) {
-      return json({ error: "공식 홈페이지에서 분석 가능한 본문을 가져오지 못했습니다." }, 422);
-    }
+    console.log("[analyze] start", {
+      companyName,
+      hasProvidedOfficialUrl: Boolean(input.officialUrl),
+      disambiguationKeywordCount: input.disambiguationKeywords?.length ?? 0,
+      manualSourceCount: input.manualSourceUrls?.length ?? 0,
+      analysisMode,
+    });
 
-    const allCandidates = await extractCandidates(env, companyName, pages);
-    if (allCandidates.length === 0) {
-      return json({ error: "공식 페이지에서 경영진 후보를 찾지 못했습니다." }, 422);
-    }
+    stage = "identity";
+    const requestedOfficialUrl = normalizeUrl(input.officialUrl);
+    const wikidataUrl = requestedOfficialUrl ? null : await findOfficialWebsite(companyName);
+    const officialUrl = requestedOfficialUrl ?? wikidataUrl ?? undefined;
+    const company = buildCompanyIdentity(input, officialUrl);
+    warnings.push(...company.identityWarnings);
+    console.log("[analyze] identity_complete", { companyName, officialUrl, identityStatus: company.identityStatus });
 
-    const companyArticles = await searchGdelt(`"${companyName}"`, companyName, undefined, 10);
-    const executives: ExecutiveAnalysis[] = [];
-    for (const candidate of allCandidates) {
-      const articles = await searchPersonArticles(candidate.name, companyName);
-      const executive = await summarizeExecutive(env, companyName, candidate, articles, allCandidates, Boolean(wikidataUrl));
-      executives.push(executive);
-    }
+    stage = "crawl";
+    const pages = officialUrl ? await crawlOfficialPages(officialUrl) : [];
+    console.log("[analyze] pages_collected", { companyName, count: pages.length, urls: pages.map((page) => page.url) });
 
-    const allArticles = unique([...companyArticles, ...executives.flatMap((item) => item.articles)], (article) => article.url).sort(
-      (a, b) => Date.parse(b.publishedDate) - Date.parse(a.publishedDate),
+    stage = "official_people";
+    const officialCandidates = pages.length > 0 ? await extractOfficialCandidates(env, company, pages) : [];
+    console.log("[analyze] official_people_extracted", {
+      companyName,
+      count: officialCandidates.length,
+      people: officialCandidates.map((candidate) => ({ name: candidate.name, title: candidate.title, personType: candidate.personType })),
+    });
+
+    const hasOfficialExecutive = officialCandidates.some(
+      (candidate) => candidate.personType === "executive" && candidate.currentOrPast !== "past" && Boolean(candidate.evidence),
     );
+    if (!hasOfficialExecutive) warnings.push("No current executive was confirmed from official sources; external fallback was used.");
 
+    stage = "external_sources";
+    const discoveredSources = await searchExternalSources(companyName, company.productKeywords);
+    const manual = manualSources(input.manualSourceUrls);
+    const externalSources = unique([...discoveredSources, ...manual], (source) => source.url).map((source) => ({
+      ...source,
+      sourceGrade: source.sourceGrade ?? sourceGrade(source.sourceType),
+    }));
+    console.log("[analyze] external_sources_collected", {
+      companyName,
+      discoveredCount: discoveredSources.length,
+      manualCount: manual.length,
+      totalCount: externalSources.length,
+    });
+
+    stage = "external_evidence";
+    const externalEvidence = await extractExternalEvidence(env, company, externalSources);
+    console.log("[analyze] external_evidence_extracted", {
+      companyName,
+      count: externalEvidence.length,
+      people: externalEvidence.map((item) => ({ name: item.name, title: item.title, personType: item.personType })),
+    });
+
+    stage = "merge_profiles";
+    const profiles = mergeProfiles(officialCandidates, externalEvidence);
+    console.log("[analyze] profiles_merged", { companyName, count: profiles.length });
+    if (profiles.length === 0) {
+      return json({ error: "분석 가능한 인물 정보를 찾지 못했습니다.", warnings }, 422);
+    }
+
+    stage = "person_summaries";
+    const people = await Promise.all(profiles.map((profile) => summarizeProfile(env, profile)));
+    const grouped = splitPeople(people);
+
+    stage = "company_summary";
     const companySummary = await generateJson<CompanySummaryJson>(
       env,
-      buildCompanySummaryPrompt(companyName, officialUrl, executives, allArticles),
+      buildCompanySummaryPrompt(company, people, externalSources, warnings),
     );
 
-    const sources = unique(
-      [...pages.map((page) => page.url), ...executives.flatMap((item) => item.source_urls), ...allArticles.map((article) => article.url)],
-      (url) => url,
-    );
-
-    const result: CompanyAnalysis = {
-      companyName,
-      officialUrl,
-      company_overview: String(companySummary.company_overview ?? "확인 필요"),
-      key_executives: executives,
-      management_strengths: toArray(companySummary.management_strengths),
-      potential_risks: toArray(companySummary.potential_risks),
-      questions_to_verify: toArray(companySummary.questions_to_verify),
-      one_line_summary: String(companySummary.one_line_summary ?? "확인 필요"),
-      articles: allArticles,
-      sources,
+    const result: CompanyAnalysisResult = {
+      company,
+      analysisMode,
+      sourceSummary: {
+        officialSourceCount: pages.length,
+        externalSourceCount: externalSources.filter((source) => source.sourceType !== "manual_url").length,
+        manualSourceCount: manual.length,
+        failedSourceCount: 0,
+      },
+      ...grouped,
+      companySummary: {
+        oneLineSummary: String(companySummary.oneLineSummary ?? "확인 필요"),
+        managementStrengths: toArray(companySummary.managementStrengths),
+        potentialRisks: toArray(companySummary.potentialRisks),
+        questionsToVerify: uniqueStrings([...toArray(companySummary.questionsToVerify), ...warnings]),
+      },
+      articles: externalSources,
+      warnings,
       createdAt: new Date().toISOString(),
     };
 
+    console.log("[analyze] complete", {
+      companyName,
+      executiveCount: result.executives.length,
+      leadershipCount: result.leadership.length,
+      advisorCount: result.advisors.length,
+      investorCount: result.investors.length,
+      sourceCount: result.articles.length,
+    });
     return json(result);
   } catch (error) {
     const message = error instanceof Error ? error.message : "분석 중 알 수 없는 오류가 발생했습니다.";
+    console.error("[analyze] failed", { stage, message });
     return json({ error: message }, 500);
   }
 };
+

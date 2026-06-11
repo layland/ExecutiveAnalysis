@@ -5,12 +5,12 @@ import { DownloadButtons } from "./components/DownloadButtons";
 import { ExecutiveCard } from "./components/ExecutiveCard";
 import { LoadingSteps } from "./components/LoadingSteps";
 import { SearchForm } from "./components/SearchForm";
-import type { CompanyAnalysis, CompanyInput } from "./types";
+import type { CompanyAnalysis, CompanyInput, PersonAnalysis } from "./types";
 
 const CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
 
 function cacheKey(input: CompanyInput) {
-  return `startup-exec:${input.companyName.trim().toLowerCase()}:${(input.officialUrl ?? "").trim().toLowerCase()}`;
+  return `startup-exec:${input.companyName.trim().toLowerCase()}:${(input.officialUrl ?? "").trim().toLowerCase()}:${(input.disambiguationKeywords ?? []).join("|").toLowerCase()}:${(input.manualSourceUrls ?? []).join("|").toLowerCase()}:${input.analysisMode ?? "source_based"}`;
 }
 
 function readCache(input: CompanyInput): CompanyAnalysis | null {
@@ -29,8 +29,22 @@ function writeCache(input: CompanyInput, data: CompanyAnalysis) {
   localStorage.setItem(cacheKey(input), JSON.stringify({ savedAt: Date.now(), data }));
 }
 
+function PersonSection({ title, people }: { title: string; people: PersonAnalysis[] }) {
+  if (people.length === 0) return null;
+  return (
+    <section className="grid gap-3">
+      <h2 className="text-lg font-semibold text-ink">{title}</h2>
+      <div className="grid gap-4 xl:grid-cols-2">
+        {people.map((person) => (
+          <ExecutiveCard key={`${title}-${person.name}-${person.primaryTitle}`} person={person} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
 export default function App() {
-  const [input, setInput] = useState<CompanyInput>({ companyName: "", officialUrl: "" });
+  const [input, setInput] = useState<CompanyInput>({ companyName: "", officialUrl: "", analysisMode: "source_based" });
   const [analysis, setAnalysis] = useState<CompanyAnalysis | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -53,8 +67,16 @@ export default function App() {
       return;
     }
 
+    const requestInput: CompanyInput = {
+      companyName,
+      officialUrl,
+      disambiguationKeywords: input.disambiguationKeywords ?? [],
+      manualSourceUrls: input.manualSourceUrls ?? [],
+      analysisMode: input.analysisMode ?? "source_based",
+    };
+
     if (!forceRefresh) {
-      const cached = readCache({ companyName, officialUrl });
+      const cached = readCache(requestInput);
       if (cached) {
         setAnalysis(cached);
         return;
@@ -67,14 +89,14 @@ export default function App() {
       const response = await fetch("/api/analyze", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ companyName, officialUrl }),
+        body: JSON.stringify(requestInput),
       });
       const payload = await response.json().catch(() => null);
       if (!response.ok) {
         throw new Error(payload?.error ?? "분석 요청에 실패했습니다.");
       }
       setAnalysis(payload as CompanyAnalysis);
-      writeCache({ companyName, officialUrl }, payload as CompanyAnalysis);
+      writeCache(requestInput, payload as CompanyAnalysis);
     } catch (err) {
       setError(err instanceof Error ? err.message : "알 수 없는 오류가 발생했습니다.");
     } finally {
@@ -88,9 +110,7 @@ export default function App() {
         <header className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
           <div>
             <h1 className="text-2xl font-bold text-ink sm:text-3xl">Startup Executive Intelligence</h1>
-            <p className="mt-2 text-sm text-slate-600">
-              공식 웹페이지와 공개 뉴스 메타데이터 기반 경영진 분석 대시보드
-            </p>
+            <p className="mt-2 text-sm text-slate-600">공개 출처 기반 경영진, 리더십, 자문, 투자자 분석 대시보드</p>
           </div>
         </header>
 
@@ -103,11 +123,11 @@ export default function App() {
           <>
             <CompanySummary analysis={analysis} />
             <DownloadButtons analysis={analysis} />
-            <section className="grid gap-4 xl:grid-cols-2">
-              {analysis.key_executives.map((executive) => (
-                <ExecutiveCard key={`${executive.name}-${executive.current_title}`} executive={executive} />
-              ))}
-            </section>
+            <PersonSection title="경영진" people={analysis.executives} />
+            <PersonSection title="리더십" people={analysis.leadership} />
+            <PersonSection title="어드바이저" people={analysis.advisors} />
+            <PersonSection title="투자자" people={analysis.investors} />
+            <PersonSection title="확인 필요 인물" people={analysis.unknownPeople} />
             <ArticleTable articles={analysis.articles} />
           </>
         )}
@@ -115,3 +135,4 @@ export default function App() {
     </main>
   );
 }
+

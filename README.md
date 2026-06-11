@@ -14,7 +14,7 @@ npm run dev
 
 ```env
 GEMINI_API_KEY=your_key_here
-GEMINI_MODEL=gemini-1.5-flash
+GEMINI_MODEL=gemini-3.1-flash-lite
 ```
 
 로컬 전체 앱은 `http://127.0.0.1:8788`에서 실행됩니다. 프론트엔드만 빠르게 확인하려면 `npm run vite:dev`를 사용할 수 있지만, 이 경우 Pages Functions API는 같이 실행되지 않습니다.

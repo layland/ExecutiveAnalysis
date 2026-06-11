@@ -1,50 +1,83 @@
+export type AnalysisMode = "source_based" | "quick_llm" | "compare";
+
+export type PersonType = "executive" | "leadership" | "advisor" | "investor" | "unknown";
+
+export type SourceGrade = "official" | "external_verified" | "database" | "news_search" | "manual" | "low_confidence";
+
+export type VerificationGrade = "A" | "B" | "C" | "D" | "E";
+
 export type CompanyInput = {
   companyName: string;
   officialUrl?: string;
+  disambiguationKeywords?: string[];
+  manualSourceUrls?: string[];
+  analysisMode?: AnalysisMode;
 };
 
-export type ExecutiveCandidate = {
-  name: string;
-  title: string;
-  current_or_past: "current" | "past" | "unclear";
-  evidence: string;
-  source_url: string;
-  confidence: number;
+export type CompanyIdentity = {
+  companyName: string;
+  normalizedName: string;
+  officialUrl?: string;
+  domain?: string;
+  productKeywords: string[];
+  description?: string;
+  identityStatus: "confirmed" | "likely" | "unclear";
+  identityWarnings: string[];
 };
 
-export type Article = {
+export type ExternalSource = {
   title: string;
   url: string;
-  source: string;
-  publishedDate: string;
+  sourceName?: string;
+  sourceDomain: string;
+  publishedDate?: string;
   snippet?: string;
+  sourceType:
+    | "funding_article"
+    | "interview_article"
+    | "partner_case_study"
+    | "database_profile"
+    | "news_article"
+    | "manual_url"
+    | "unknown";
+  matchedKeywords: string[];
+  sourceGrade?: SourceGrade;
   relatedPerson?: string;
-  relatedCompany: string;
 };
 
-export type ExecutiveAnalysis = {
+export type PersonAnalysis = {
   name: string;
-  current_title: string;
-  career_summary: string[];
-  recent_news_summary: string[];
-  business_implications: string[];
-  risks_or_unknowns: string[];
-  source_urls: string[];
-  confidence_score: number;
-  confidence_level: "높음" | "보통" | "낮음" | "확인 필요";
-  articles: Article[];
+  primaryTitle: string;
+  personType: PersonType;
+  verificationGrade: VerificationGrade;
+  confirmedFacts: string[];
+  interpretation: string[];
+  risksOrUnknowns: string[];
+  sourceUrls: string[];
 };
 
 export type CompanyAnalysis = {
-  companyName: string;
-  officialUrl?: string;
-  company_overview: string;
-  key_executives: ExecutiveAnalysis[];
-  management_strengths: string[];
-  potential_risks: string[];
-  questions_to_verify: string[];
-  one_line_summary: string;
-  articles: Article[];
-  sources: string[];
+  company: CompanyIdentity;
+  analysisMode: AnalysisMode;
+  sourceSummary: {
+    officialSourceCount: number;
+    externalSourceCount: number;
+    manualSourceCount: number;
+    failedSourceCount: number;
+  };
+  executives: PersonAnalysis[];
+  leadership: PersonAnalysis[];
+  advisors: PersonAnalysis[];
+  investors: PersonAnalysis[];
+  unknownPeople: PersonAnalysis[];
+  companySummary: {
+    oneLineSummary: string;
+    managementStrengths: string[];
+    potentialRisks: string[];
+    questionsToVerify: string[];
+  };
+  articles: ExternalSource[];
+  warnings: string[];
   createdAt: string;
 };
+
